@@ -385,12 +385,12 @@ async function startServer(port = 3000) {
   const chatSubscribers = new Map();
   const allConnectedClients = new Set();
   const typingState = new Map();
+  const presenceMap = new Map(); // userId -> { textChannelId, voiceChannelId }
 
   function send(ws, msg) { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg)); }
   let lastMessageTime = 0;
   function nextMessageTime() { lastMessageTime = Math.max(Date.now(), lastMessageTime + 1); return lastMessageTime; }
-
-  async function createChatMessage(channelId, userId, { text, imageDataUrl, audioDataUrl, videoId, fileId, fileName, replyToId, mentions }) {
+    async function createChatMessage(channelId, userId, { text, imageDataUrl, audioDataUrl, videoId, fileId, fileName, replyToId, mentions }) {
     try {
       const cleanText = (text || "").trim().slice(0, 2000);
       let cleanImage = null;
@@ -449,6 +449,21 @@ async function startServer(port = 3000) {
     } catch (err) { return null; }
   }
 
+  function broadcastPresence() {
+    const list = [];
+    for (const [userId, state] of presenceMap.entries()) {
+      const user = db.users.find(u => u.id === userId);
+      if (user) {
+        list.push({
+          userId, username: user.username, avatarDataUrl: user.avatarDataUrl || user.googlePicture || null,
+          textChannelId: state.textChannelId, voiceChannelId: state.voiceChannelId
+        });
+      }
+    }
+    const payload = { type: "presence-update", users: list };
+    for (const client of allConnectedClients) send(client, payload);
+  }
+
   wss.on("connection", (ws, req) => {
     const url = new URL(req.url, "http://localhost");
     const token = url.searchParams.get("token");
@@ -462,23 +477,72 @@ async function startServer(port = 3000) {
     const author = db.users.find((u) => u.id === userId);
     ws.userId = userId; ws.username = author ? author.username : "?";
     ws.avatarDataUrl = author ? author.avatarDataUrl || author.googlePicture || null : null;
-    ws.peerId = crypto.randomUUID(); ws.channelId = null;
+    ws.peerId = crypto.randomUUID(); 
+    ws.textChannelId = null;
+    ws.voiceChannelId = null;
+
+    // Add to presence
+    presenceMap.set(userId, { textChannelId: null, voiceChannelId: null });
+    broadcastPresence();
 
     ws.on("message", (raw) => {
       let msg; try { msg = JSON.parse(raw); } catch { return; }
 
       if (msg.type === "enter-channel") {
         if (!channelIfMember(msg.channelId, ws.userId)) return send(ws, { type: "error", message: "Canal não encontrado." });
-        ws.channelId = msg.channelId;
+        
+        ws.textChannelId = msg.channelId;
+        
+        const channel = db.channels.find(c => c.id === msg.channelId);
+        const isVoiceChannel = channel && channel.type === "voice";
+
+        if (isVoiceChannel || !ws.voiceChannelId) {
+          ws.voiceChannelId = msg.channelId;
+        }
+
+        // Update presence map
+        const pState = presenceMap.get(ws.userId);
+        if (pState) { pState.textChannelId = ws.textChannelId; pState.voiceChannelId = ws.voiceChannelId; }
+        broadcastPresence();
+
         let subs = chatSubscribers.get(msg.channelId) || new Set();
-        subs.add(ws); chatSubscribers.set(msg.channelId, subs);
+        subs.add(ws); 
+        chatSubscribers.set(msg.channelId, subs);
+
+        let room = callRooms.get(ws.voiceChannelId) || new Map();
+        const existingPeers = [...room.values()]
+          .filter(peer => peer !== ws)
+          .map((peer) => ({ id: peer.peerId, username: peer.username, avatarDataUrl: peer.avatarDataUrl }));
         
-        let room = callRooms.get(msg.channelId) || new Map();
-        const existingPeers = [...room.values()].map((peer) => ({ id: peer.peerId, username: peer.username, avatarDataUrl: peer.avatarDataUrl }));
-        room.set(ws.peerId, ws); callRooms.set(msg.channelId, room);
-        
-        send(ws, { type: "entered", channelId: msg.channelId, selfId: ws.peerId, peers: existingPeers });
-        for (const peer of room.values()) { if (peer !== ws) send(peer, { type: "peer-joined", id: ws.peerId, username: ws.username, avatarDataUrl: ws.avatarDataUrl }); }
+        room.set(ws.peerId, ws); 
+        callRooms.set(ws.voiceChannelId, room);
+
+        send(ws, { 
+          type: "entered", 
+          channelId: msg.channelId, 
+          voiceChannelId: ws.voiceChannelId, 
+          selfId: ws.peerId, 
+          peers: existingPeers 
+        });
+
+        for (const peer of room.values()) { 
+          if (peer !== ws) send(peer, { type: "peer-joined", id: ws.peerId, username: ws.username, avatarDataUrl: ws.avatarDataUrl }); 
+        }
+        return;
+      }
+
+      if (msg.type === "leave-voice") {
+        const room = callRooms.get(ws.voiceChannelId);
+        if (room) {
+          room.delete(ws.peerId);
+          for (const peer of room.values()) send(peer, { type: "peer-left", id: ws.peerId });
+          if (room.size === 0) callRooms.delete(ws.voiceChannelId);
+        }
+        ws.voiceChannelId = null;
+        const pState = presenceMap.get(ws.userId);
+        if (pState) pState.voiceChannelId = null;
+        broadcastPresence();
+        send(ws, { type: "voice-left" });
         return;
       }
 
@@ -517,28 +581,41 @@ async function startServer(port = 3000) {
       }
 
       if (["offer", "answer", "ice-candidate"].includes(msg.type)) {
-        const room = callRooms.get(ws.channelId);
+        const room = callRooms.get(ws.voiceChannelId);
         if (room) { const target = room.get(msg.target); if (target) send(target, { ...msg, from: ws.peerId }); }
       }
 
       if (msg.type === "screen-share-ended") {
-        const room = callRooms.get(ws.channelId);
+        const room = callRooms.get(ws.voiceChannelId);
         if (room) for (const peer of room.values()) { if (peer !== ws) send(peer, { type: "screen-share-ended", from: ws.peerId }); }
       }
     });
 
     ws.on("close", () => {
       allConnectedClients.delete(ws);
-      const channelTyping = typingState.get(ws.channelId);
+      presenceMap.delete(ws.userId);
+      broadcastPresence();
+
+      const channelTyping = typingState.get(ws.textChannelId);
       if (channelTyping && channelTyping.has(ws.userId)) {
-        clearTimeout(channelTyping.get(ws.userId)); channelTyping.delete(ws.userId);
-        const subs = chatSubscribers.get(ws.channelId);
-        if (subs) for (const peer of subs) send(peer, { type: "typing-stop", channelId: ws.channelId, userId: ws.userId });
+        clearTimeout(channelTyping.get(ws.userId)); 
+        channelTyping.delete(ws.userId);
+        const subs = chatSubscribers.get(ws.textChannelId);
+        if (subs) for (const peer of subs) send(peer, { type: "typing-stop", channelId: ws.textChannelId, userId: ws.userId });
       }
-      const room = callRooms.get(ws.channelId);
-      if (room) { room.delete(ws.peerId); for (const peer of room.values()) send(peer, { type: "peer-left", id: ws.peerId }); if (room.size === 0) callRooms.delete(ws.channelId); }
-      const subs = chatSubscribers.get(ws.channelId);
-      if (subs) { subs.delete(ws); if (subs.size === 0) chatSubscribers.delete(ws.channelId); }
+      
+      const room = callRooms.get(ws.voiceChannelId);
+      if (room) { 
+        room.delete(ws.peerId); 
+        for (const peer of room.values()) send(peer, { type: "peer-left", id: ws.peerId }); 
+        if (room.size === 0) callRooms.delete(ws.voiceChannelId); 
+      }
+      
+      const subs = chatSubscribers.get(ws.textChannelId);
+      if (subs) { 
+        subs.delete(ws); 
+        if (subs.size === 0) chatSubscribers.delete(ws.textChannelId); 
+      }
     });
   });
 
