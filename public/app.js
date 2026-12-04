@@ -21,6 +21,9 @@ let micMuted = false;
 let isInCall = false;
 let currentVoiceChannelId = null;
 
+// Presença global de usuários
+let globalPresence = new Map(); // userId -> { textChannelId, voiceChannelId, username, avatarDataUrl }
+
 let rtcConfig = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
 const typingUsers = new Map();
 let typingTimeout = null;
@@ -520,20 +523,17 @@ function selectChannel(channelId, channelName) {
   const callColumn = document.querySelector(".call-column");
   const chatColumn = document.querySelector(".chat-column");
   
-  // A LÓGICA CORRETA:
+  // Se for canal de voz: esconde o chat
   if (activeChannelType === "voice") {
-    // Se clicou em um canal de VOZ: esconde o chat e mostra a tela de call
     callColumn.style.display = "flex"; 
     chatColumn.style.display = "none"; 
   } else {
-    // Se clicou em um canal de TEXTO: mostra o chat!
+    // Se for texto: se estiver em call, mostra os dois. Se não, mostra só o chat.
     if (isInCall) {
-      // Se já estiver em call, mostra os dois lado a lado (call na esquerda, chat na direita)
       callColumn.style.display = "flex";
       chatColumn.style.display = "flex";
       chatColumn.style.width = "320px";
     } else {
-      // Se não estiver em call, mostra só o chat ocupando tudo
       callColumn.style.display = "none";
       chatColumn.style.display = "flex";
       chatColumn.style.width = "100%";
@@ -1048,6 +1048,14 @@ async function connectToChannel(channelId) {
   ws.onmessage = async (event) => {
     const msg = JSON.parse(event.data);
     switch (msg.type) {
+      case "presence-update": {
+        globalPresence.clear();
+        for (const u of msg.users) {
+          globalPresence.set(u.userId, u);
+        }
+        renderChannelList(); // Redesenha os canais com os usuários atualizados
+        break;
+      }
       case "entered": {
         selfPeerId = msg.selfId;
         isInCall = true;
@@ -1056,6 +1064,13 @@ async function connectToChannel(channelId) {
         updateWaitingText(); renderParticipantsBar(); renderTopbarParticipants();
         for (const peerId of knownPeers.keys()) await ensureConnection(peerId, "out");
         if (activeChannelType === "voice") await ensureMicJoined();
+        updateConnectionPanel();
+        break;
+      }
+      case "voice-left": {
+        isInCall = false;
+        currentVoiceChannelId = null;
+        leaveCall();
         updateConnectionPanel();
         break;
       }
@@ -1209,10 +1224,8 @@ function createPeerConnection(peerId, direction) {
   conn.onicecandidate = (event) => { if (event.candidate && ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ice-candidate", target: peerId, candidate: event.candidate })); };
   
   conn.onconnectionstatechange = () => {
-    if (conn.connectionState === "connected") {
-      // statusText.textContent = "Transmitindo ao vivo";
-    } else if (conn.connectionState === "failed" || conn.connectionState === "disconnected") {
-      console.warn(`Conexão com ${peerId} falhou. Tentando reconectar...`);
+    if (conn.connectionState === "failed" || conn.connectionState === "disconnected") {
+      console.warn(`Conexão com ${peerId} falhou.`);
     }
   };
 
@@ -1239,12 +1252,10 @@ function renderParticipantsBar() {
   meCircle.dataset.key = "me";
   meCircle.innerHTML = `<div class="avatar-lg" data-user-id="me" style="cursor:pointer;">${avatarHtml(currentUser?.username, currentUser?.avatarDataUrl)}</div><div class="participant-name">Você</div>`;
   meCircle.querySelector('[data-user-id="me"]').addEventListener("click", () => openUserCard(currentUser));
-  
   meCircle.querySelector('[data-user-id="me"]').addEventListener("contextmenu", (e) => {
     e.preventDefault();
     openUserContextMenu("me", currentUser.username, currentUser.avatarDataUrl, e.clientX, e.clientY);
   });
-  
   participantsCircleRow.appendChild(meCircle);
 
   for (const [peerId, peer] of knownPeers) {
@@ -1252,7 +1263,6 @@ function renderParticipantsBar() {
     circle.className = "participant-circle";
     circle.dataset.key = peerId;
     circle.innerHTML = `<div class="avatar-lg" data-peer-id="${peerId}" style="cursor:pointer;">${avatarHtml(peer.username, peer.avatarDataUrl)}</div><div class="participant-name">${escapeHtml(peer.username)}</div>`;
-    
     circle.querySelector('[data-peer-id]').addEventListener("click", async () => {
       try {
         const friends = await api("/api/friends");
@@ -1261,12 +1271,10 @@ function renderParticipantsBar() {
         else openUserCard({ username: peer.username, avatarDataUrl: peer.avatarDataUrl });
       } catch { openUserCard({ username: peer.username, avatarDataUrl: peer.avatarDataUrl }); }
     });
-    
     circle.querySelector('[data-peer-id]').addEventListener("contextmenu", (e) => {
       e.preventDefault();
       openUserContextMenu(peerId, peer.username, peer.avatarDataUrl, e.clientX, e.clientY);
     });
-    
     participantsCircleRow.appendChild(circle);
   }
   updateChannelSidebarPresence();
@@ -1296,12 +1304,10 @@ function renderTopbarParticipants() {
         else openUserCard({ username: peer.username, avatarDataUrl: peer.avatarDataUrl });
       } catch { openUserCard({ username: peer.username, avatarDataUrl: peer.avatarDataUrl }); }
     });
-    
     avatar.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       openUserContextMenu(peerId, peer.username, peer.avatarDataUrl, e.clientX, e.clientY);
     });
-    
     container.appendChild(avatar);
     count++;
   }
@@ -1373,12 +1379,10 @@ function showVideoTile(peerId, username, stream) {
   if (!tile) {
     tile = document.createElement("div"); tile.className = "video-tile"; tile.id = `tile-${peerId}`;
     tile.innerHTML = `<video autoplay playsinline muted></video><span class="video-tile-label">${escapeHtml(username)}</span>`;
-    
     tile.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       openUserContextMenu(peerId, username, knownPeers.get(peerId)?.avatarDataUrl, e.clientX, e.clientY);
     });
-    
     videoGrid.appendChild(tile);
   }
   const videoEl = tile.querySelector("video");
@@ -1494,6 +1498,9 @@ function stopSharing() {
 }
 
 leaveChannelBtn.addEventListener("click", () => {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "leave-voice" }));
+  }
   isInCall = false;
   currentVoiceChannelId = null;
   leaveCall(); 
@@ -1910,9 +1917,7 @@ connectionDisconnectBtn.addEventListener("click", () => {
 // === MENU DE CONTEXTO DE USUÁRIO (BOTÃO DIREITO) ===
 function openUserContextMenu(peerId, username, avatarDataUrl, x, y) {
   if (!peerId) return;
-  
   contextTargetUser = { peerId, username, avatarDataUrl };
-  
   userContextMenu.classList.remove("hidden");
   const menuWidth = 240;
   const menuHeight = 380;
@@ -1922,11 +1927,9 @@ function openUserContextMenu(peerId, username, avatarDataUrl, x, y) {
   if (top + menuHeight > window.innerHeight) top = window.innerHeight - menuHeight - 10;
   userContextMenu.style.left = `${left}px`;
   userContextMenu.style.top = `${top}px`;
-  
   ctxUserVolumeSlider.value = (userVolumes.get(peerId) ?? 1) * 100;
   ctxMuteCheckbox.checked = mutedUsers.has(peerId);
   ctxMuteSfxCheckbox.checked = mutedSfxUsers.has(peerId);
-  
   const isMe = peerId === "me";
   document.getElementById("ctx-user-call").style.display = isMe ? "none" : "flex";
   document.getElementById("ctx-user-add-friend").style.display = isMe ? "none" : "flex";
@@ -1987,7 +1990,6 @@ ctxMuteCheckbox.addEventListener("change", () => {
   const isMuted = ctxMuteCheckbox.checked;
   if (isMuted) mutedUsers.add(contextTargetUser.peerId);
   else mutedUsers.delete(contextTargetUser.peerId);
-  
   const audioEl = document.getElementById(`audio-${contextTargetUser.peerId}`);
   if (audioEl) {
     audioEl.volume = isMuted ? 0 : (userVolumes.get(contextTargetUser.peerId) ?? 1) * (deafened ? 0 : 1);
